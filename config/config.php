@@ -12,7 +12,7 @@ return [
     'max_per_run'     => (int)(getenv('NAVII_MAX_PER_RUN') ?: 10),
 
     'target_prefs'    => array_filter(explode(',', (string)(getenv('NAVII_TARGET_PREFS') ?: implode(',', array_map(fn($i) => sprintf('%02d', $i), range(1, 47)))))),
-    'target_kbns'     => array_filter(explode(',', (string)(getenv('NAVII_TARGET_KBNS') ?: '2'))),
+    'target_kbns'     => array_filter(explode(',', (string)(getenv('NAVII_TARGET_KBNS') ?: '1,2,3,4'))),
 
     // 一覧検索パラメータ
     'list_local_only' => (string)(getenv('NAVII_LOCAL_ONLY') ?: '1'),  // lo 先頭1桁: 1=その自治体のみ, 0=周辺含む

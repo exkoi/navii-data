@@ -9,6 +9,7 @@ date_default_timezone_set('Asia/Tokyo');
 use Exp\NaviiData\CircuitBreaker;
 use Exp\NaviiData\Db;
 use Exp\NaviiData\HttpClient;
+use Exp\NaviiData\JobPicker;
 use Exp\NaviiData\ListPageParser;
 use Exp\NaviiData\Logger;
 use Exp\NaviiData\RateLimiter;
@@ -49,7 +50,7 @@ if (!$targetPrefs) {
     exit(1);
 }
 
-$next = pickNextListJob($pdo, $targetPrefs);
+$next = JobPicker::nextList($pdo, $targetPrefs);
 if ($next === null) {
     $logger->info('all target municipalities completed for known pages');
     exit(0);
@@ -84,6 +85,7 @@ $logger->info(sprintf(
 $pdo->beginTransaction();
 try {
     // 新規施設は status='pending' で挿入、既存施設は last_seen_at と code5 を更新。
+    // 詳細が消えて skip にした施設が一覧に再び現れたら pending に戻す。
     // code5 はクロール起点 lo の後5桁。同一施設が別 lo で再ヒットしたら最後の値で上書き。
     $code5 = substr($lo, 1);
     $upsertFacility = $pdo->prepare(
@@ -91,7 +93,9 @@ try {
          VALUES (:cd, :pref, :kbn, :code5, datetime("now", "+9 hours"), datetime("now", "+9 hours"), "pending")
          ON CONFLICT(kikan_cd, pref_cd, kikan_kbn) DO UPDATE SET
            last_seen_at = datetime("now", "+9 hours"),
-           code5        = excluded.code5'
+           code5        = excluded.code5,
+           status       = CASE WHEN status = "skip" THEN "pending" ELSE status END,
+           deleted_at   = NULL'
     );
 
     foreach ($parsed['facilities'] as $f) {
@@ -123,66 +127,9 @@ try {
 $logger->info("done lo={$lo} ({$loName}) page={$page} stored=" . count($parsed['facilities']));
 
 /**
- * 次にクロールすべき (lo, page, name) を選ぶ。target_prefs に含まれる都道府県の
- * 市区町村のうち、DesignatedCity（政令市の親、ナビイでは無効）を除外。
- *
- * 優先順:
- *  1. まだ page=0 を取得していない lo（total_count を把握するため）
- *  2. page=0 の total_count から計算した max_page まで未到達の lo
- *
- * @param list<string> $targetPrefs
- * @return array{0:string,1:int,2:string}|null
+ * 取得済みページの再取得に失敗しても done のままにする（fetched_at は進むので次の周回で再試行）。
+ * error に落とすと未取得扱いで最優先になり、そのページで一覧巡回が止まり続けるため。
  */
-function pickNextListJob(PDO $pdo, array $targetPrefs): ?array
-{
-    $placeholders = implode(',', array_fill(0, count($targetPrefs), '?'));
-    $stmt = $pdo->prepare(
-        "SELECT lo, name FROM state.municipalities
-         WHERE pref_cd IN ({$placeholders})
-           AND admin_class != 'DesignatedCity'
-         ORDER BY code5"
-    );
-    $stmt->execute(array_values($targetPrefs));
-    $munis = $stmt->fetchAll();
-
-    if (!$munis) {
-        return null;
-    }
-
-    // 1. page=0 がまだ done でない lo を優先
-    $checkP0 = $pdo->prepare('SELECT status FROM state.list_progress WHERE lo = :lo AND page = 0');
-    foreach ($munis as $m) {
-        $checkP0->execute([':lo' => $m['lo']]);
-        $row = $checkP0->fetch();
-        if (!$row || $row['status'] !== 'done') {
-            return [(string)$m['lo'], 0, (string)$m['name']];
-        }
-    }
-
-    // 2. 各 lo について、次の未取得ページを選ぶ
-    $perPage = 20;
-    $progress = $pdo->prepare(
-        'SELECT total_count, MAX(page) AS last_page
-         FROM state.list_progress
-         WHERE lo = :lo AND status = "done"'
-    );
-    foreach ($munis as $m) {
-        $progress->execute([':lo' => $m['lo']]);
-        $row = $progress->fetch();
-        if (!$row || $row['last_page'] === null) {
-            return [(string)$m['lo'], 0, (string)$m['name']];
-        }
-        $total = (int)($row['total_count'] ?? 0);
-        $lastPage = (int)$row['last_page'];
-        $maxPage = $total > 0 ? (int)floor(($total - 1) / $perPage) : 0;
-        if ($lastPage < $maxPage) {
-            return [(string)$m['lo'], $lastPage + 1, (string)$m['name']];
-        }
-    }
-
-    return null;
-}
-
 function upsertListProgress(
     PDO $pdo,
     string $lo,
@@ -200,7 +147,8 @@ function upsertListProgress(
            total_count = COALESCE(excluded.total_count, state.list_progress.total_count),
            facility_count = excluded.facility_count,
            fetched_at = excluded.fetched_at,
-           status = excluded.status'
+           status = CASE WHEN excluded.status = "error" AND state.list_progress.status = "done"
+                         THEN "done" ELSE excluded.status END'
     );
     $stmt->execute([
         ':lo' => $lo,

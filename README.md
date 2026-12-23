@@ -63,7 +63,7 @@ php bin/build-municipalities.php   # 約1900件の市区町村マスタを取得
 | 環境変数 | デフォルト | 説明 |
 |---|---|---|
 | `NAVII_TARGET_PREFS` | `13` | 対象都道府県（JIS X 0401、カンマ区切り）|
-| `NAVII_TARGET_KBNS` | `2` | 対象 kikanKbn（1=病院, 2=診療所, 3=歯科, 4=助産所）|
+| `NAVII_TARGET_KBNS` | `1,2,3,4` | 対象 kikanKbn（1=病院, 2=診療所, 3=歯科, 4=助産所）|
 | `NAVII_MAX_PER_RUN` | `10` | 1cron 実行で取得する詳細ページ数 |
 | `NAVII_SLEEP_MIN` | `3` | リクエスト間スリープ最小秒 |
 | `NAVII_SLEEP_MAX` | `10` | リクエスト間スリープ最大秒 |
@@ -91,7 +91,7 @@ NAVII_TARGET_PREFS=13 php bin/crawl-list.php
 ```
 
 `target_prefs` に該当する市区町村を順に巡回。各 lo で `page=0` を取得 → `total_count` から最大ページ数を
-算出 → 残りページを順に取得。
+算出 → 残りページを順に取得。全ページ取得後は、取得が最も古いページから取り直し続ける（新規施設を拾うため）。
 
 URL: `/znk-web/juminkanja/S2400/initialize?sortNo=1&sjk=3&jc=MC-01&lo=NNNNNN&page=N`
 
@@ -101,8 +101,15 @@ URL: `/znk-web/juminkanja/S2400/initialize?sortNo=1&sjk=3&jc=MC-01&lo=NNNNNN&pag
 NAVII_TARGET_KBNS=2 NAVII_MAX_PER_RUN=10 php bin/crawl-detail.php
 ```
 
-`facilities.status='pending'` または `'error' で retry_count < 3 かつ next_attempt_at <= now`
-のレコードを最大 `NAVII_MAX_PER_RUN` 件処理する。
+次の優先順で最大 `NAVII_MAX_PER_RUN` 件処理する。全件取得後も 3 で回り続けるので、止まらず最新を保つ
+（全国・全区分の一巡は約36日の見込み）。
+
+1. `status='pending'`（未取得）
+2. `status='error'` かつ `next_attempt_at <= now`（間隔は1分から3倍ずつ、上限7日）
+3. `status='done'` のうち `last_scraped_at` が古い順
+
+ナビイは存在しない施設でもエラー画面を HTTP 200 で返す。その場合は `html` を上書きせず `status='skip'` にして
+`deleted_at` に確認日時を入れる（一覧に再び現れたら `pending` に戻る）。
 
 ### 3. 進捗確認
 
@@ -139,7 +146,8 @@ php bin/reset-state.php --yes --keep-html  # facilities と html は残してス
 | `first_seen_at` / `last_seen_at` | 一覧で見つけた最初／最新の時刻 |
 | `last_scraped_at` | 詳細ページを取得した最新時刻 |
 | `last_changed_at` | HTML 内容（hash）が変化した最新時刻 |
-| `status` | `pending` / `done` / `error` / `skip` |
+| `status` | `pending` / `done` / `error` / `skip`（ナビイから消えた施設。`html` は最後に保存した内容） |
+| `deleted_at` | ナビイから消えたことを確認した日時（実際に消えた日ではない）。一覧に再び現れたら NULL に戻る |
 | `retry_count`, `last_error`, `next_attempt_at` | エラーバックオフ用 |
 
 ### 運用DB: `data/navii-state.sqlite`（配布しない）

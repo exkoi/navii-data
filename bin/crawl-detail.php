@@ -8,9 +8,11 @@ date_default_timezone_set('Asia/Tokyo');
 
 use Exp\NaviiData\CircuitBreaker;
 use Exp\NaviiData\Db;
+use Exp\NaviiData\DetailPage;
 use Exp\NaviiData\HtmlCodec;
 use Exp\NaviiData\HtmlNormalizer;
 use Exp\NaviiData\HttpClient;
+use Exp\NaviiData\JobPicker;
 use Exp\NaviiData\Logger;
 use Exp\NaviiData\RateLimiter;
 
@@ -47,27 +49,7 @@ $rate = new RateLimiter($config['sleep_min_sec'], $config['sleep_max_sec']);
 $targetKbns = $config['target_kbns'];
 $maxPerRun = (int)$config['max_per_run'];
 
-$kbnPlaceholders = $targetKbns
-    ? implode(',', array_map(fn($_, $i) => ':k' . $i, $targetKbns, array_keys($targetKbns)))
-    : '';
-
-$sql = 'SELECT kikan_cd, pref_cd, kikan_kbn, content_hash, retry_count
-        FROM facilities
-        WHERE (status = "pending"
-               OR (status = "error" AND retry_count < :max_retry AND (next_attempt_at IS NULL OR next_attempt_at <= datetime("now", "+9 hours"))))';
-if ($kbnPlaceholders !== '') {
-    $sql .= " AND kikan_kbn IN ({$kbnPlaceholders})";
-}
-$sql .= ' ORDER BY status ASC, retry_count ASC, kikan_cd ASC LIMIT :lim';
-
-$stmt = $pdo->prepare($sql);
-$stmt->bindValue(':max_retry', (int)$config['max_retry'], PDO::PARAM_INT);
-$stmt->bindValue(':lim', $maxPerRun, PDO::PARAM_INT);
-foreach ($targetKbns as $i => $k) {
-    $stmt->bindValue(':k' . $i, (string)$k, PDO::PARAM_STR);
-}
-$stmt->execute();
-$jobs = $stmt->fetchAll();
+$jobs = JobPicker::details($pdo, $targetKbns, $maxPerRun);
 
 if (!$jobs) {
     $logger->info('no pending detail jobs');
@@ -100,6 +82,21 @@ foreach ($jobs as $idx => $job) {
         // 429/403 で .stop が作られていれば次ループで break
         if (file_exists($config['stop_file'])) {
             break;
+        }
+        if ($idx < count($jobs) - 1) {
+            $rate->sleep();
+        }
+        continue;
+    }
+
+    $kind = DetailPage::classify($result['body']);
+    if ($kind !== 'ok') {
+        if ($kind === 'missing') {
+            markMissing($pdo, $kikanCd, $prefCd, $kikanKbn);
+            $logger->warn("detail not found, skip cd={$kikanCd} kbn={$kikanKbn}");
+        } else {
+            markError($pdo, $kikanCd, $prefCd, $kikanKbn, 'unexpected page body', (int)$job['retry_count'] + 1);
+            $logger->error("unexpected detail page cd={$kikanCd} bytes={$result['bytes']}");
         }
         if ($idx < count($jobs) - 1) {
             $rate->sleep();
@@ -162,10 +159,21 @@ foreach ($jobs as $idx => $job) {
 
 $logger->info("done processed={$processed}");
 
+/** ナビイから消えた施設。保存済みの html は残し、巡回対象から外す。 */
+function markMissing(PDO $pdo, string $cd, string $pref, string $kbn): void
+{
+    $pdo->prepare(
+        'UPDATE facilities
+         SET status = "skip", last_error = "not found (E-0109)", next_attempt_at = NULL,
+             deleted_at = datetime("now", "+9 hours")
+         WHERE kikan_cd = :cd AND pref_cd = :pref AND kikan_kbn = :kbn'
+    )->execute([':cd' => $cd, ':pref' => $pref, ':kbn' => $kbn]);
+}
+
 function markError(PDO $pdo, string $cd, string $pref, string $kbn, string $msg, int $retryCount): void
 {
-    // バックオフ：retry_count に応じて 1分→3分→9分→27分
-    $backoffMin = (int)pow(3, $retryCount - 1);
+    // バックオフ：1分→3分→9分→27分… と伸ばし、上限7日で再試行し続ける
+    $backoffMin = min(7 * 24 * 60, 3 ** min($retryCount - 1, 9));
     $nextAt = (new DateTime('now', new DateTimeZone('Asia/Tokyo')))
         ->modify("+{$backoffMin} minutes")
         ->format('Y-m-d H:i:s');
