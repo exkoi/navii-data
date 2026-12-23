@@ -17,9 +17,19 @@ use Exp\NaviiData\RateLimiter;
 $config = require __DIR__ . '/../config/config.php';
 
 $lockHandle = fopen($config['lock_file'], 'c');
-if ($lockHandle === false || !flock($lockHandle, LOCK_EX | LOCK_NB)) {
-    fwrite(STDOUT, "another instance is running, exit\n");
-    exit(0);
+if ($lockHandle === false) {
+    fwrite(STDERR, "failed to open lock file: {$config['lock_file']}\n");
+    exit(1);
+}
+// 詳細クロールは1回で60秒を超えるため、即あきらめると一覧の番がほぼ回ってこない。
+// cron 間隔（2分）を超えない範囲で空くのを待つ。
+$waitUntil = time() + 100;
+while (!flock($lockHandle, LOCK_EX | LOCK_NB)) {
+    if (time() >= $waitUntil) {
+        fwrite(STDOUT, "another instance is running, exit\n");
+        exit(0);
+    }
+    sleep(1);
 }
 
 $logger = new Logger($config['log_dir'], 'list');

@@ -102,7 +102,7 @@ NAVII_TARGET_KBNS=2 NAVII_MAX_PER_RUN=10 php bin/crawl-detail.php
 ```
 
 次の優先順で最大 `NAVII_MAX_PER_RUN` 件処理する。全件取得後も 3 で回り続けるので、止まらず最新を保つ
-（全国・全区分の一巡は約36日の見込み）。
+（全国・全区分の一巡は約20日の見込み）。
 
 1. `status='pending'`（未取得）
 2. `status='error'` かつ `next_attempt_at <= now`（間隔は1分から3倍ずつ、上限7日）
